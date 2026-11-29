@@ -1,18 +1,23 @@
 """Build active photo galleries and retain the previous deployment's sold archive."""
-import argparse,base64,io,json,os,re,shutil,urllib.error,urllib.request
+import argparse,base64,hashlib,io,json,os,re,shutil,urllib.error,urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime,timezone
 from pathlib import Path
 from PIL import Image
 import archive,catalog
 ROOT=Path(__file__).resolve().parent
-PRODUCTION='https://'+os.environ.get('VERCEL_PROJECT_PRODUCTION_URL','watch-collection-mrbgrands-projects.vercel.app')
+PRODUCTION='https://'+os.environ.get('VERCEL_PROJECT_PRODUCTION_URL','genreps.vercel.app')
 
-def fetch(url):
+INLINE = 'data:image/jpeg;base64,'
+COVER_PATH = re.compile(r'/images/([0-9a-f]{64})\.jpg')
+
+def fetch(url, limit=128*1024*1024):
+    # Room for the one-time import of the legacy catalog with embedded JPEGs.
     request=urllib.request.Request(url,headers={'Cache-Control':'no-cache','User-Agent':'GenREPS-Build/1.1'})
     with urllib.request.urlopen(request,timeout=60) as response:
         if response.url.split('/')[2]!=url.split('/')[2]: raise RuntimeError('Previous catalog redirected; check deployment access.')
-        data=response.read(64*1024*1024+1)
-    if len(data)>64*1024*1024: raise RuntimeError('Archive exceeds 64 MiB; migrate archive storage.')
+        data=response.read(limit+1)
+    if len(data)>limit: raise RuntimeError(f'Previous deployment file exceeds {limit} bytes.')
     return data
 
 def load_previous(path=None):
@@ -28,13 +33,51 @@ def load_previous(path=None):
     if not isinstance(data.get('products'),list) or not data['products']: raise RuntimeError('Invalid previous inventory. Refusing to reset archive.')
     for p in data['products']:
         if not p.get('cover'): p['cover']=next((x for x in p['photos'] if x['id']==p['cover_id']),None)
-        if not p['cover'] or not p['cover'].get('preview','').startswith('data:image/jpeg;base64,'): raise RuntimeError('Previous cover is not self-contained: '+p['title'])
+        preview=(p['cover'] or {}).get('preview') or ''
+        if not (preview.startswith(INLINE) or COVER_PATH.fullmatch(preview)): raise RuntimeError('Invalid previous cover: '+p['title'])
     return data
 
 def cover_data(path):
     with Image.open(path) as im:
         im.thumbnail((576,1024));buf=io.BytesIO();im.convert('RGB').save(buf,'JPEG',quality=82,optimize=True)
     return 'data:image/jpeg;base64,'+base64.b64encode(buf.getvalue()).decode()
+
+def materialize_covers(products, public, previous_dir=None):
+    """Migrate legacy inline JPEGs, then carry forward only referenced cover files."""
+    external = set()
+    for product in products:
+        cover = product['cover']
+        src = cover['preview']
+        if src.startswith(INLINE):
+            raw = base64.b64decode(src[len(INLINE):], validate=True)
+            with Image.open(io.BytesIO(raw)) as im:
+                if im.format != 'JPEG':
+                    raise ValueError('Invalid cover for '+product['title'])
+                im.verify()
+            digest = hashlib.sha256(raw).hexdigest()
+            src = f'/images/{digest}.jpg'
+            (public / src[1:]).write_bytes(raw)
+            cover['preview'] = src
+        elif COVER_PATH.fullmatch(src):
+            external.add(src)
+        else:
+            raise ValueError('Invalid cover path for '+product['title'])
+
+    def restore(src):
+        target = public / src[1:]
+        if target.exists():
+            raw = target.read_bytes()
+        elif previous_dir is not None:
+            raw = (previous_dir / src[1:]).read_bytes()
+        else:
+            raw = fetch(PRODUCTION+src, limit=8*1024*1024)
+        if hashlib.sha256(raw).hexdigest() != COVER_PATH.fullmatch(src)[1]:
+            raise ValueError('Previous cover checksum mismatch: '+src)
+        if not target.exists():
+            target.write_bytes(raw)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(restore, external))
 
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--offline',action='store_true');parser.add_argument('--previous',type=Path)
@@ -56,6 +99,7 @@ def main():
         current.append(p)
     now=datetime.now(timezone.utc).isoformat()
     products=archive.reconcile(previous['products'],current,now,snapshot['skipped'])
+    materialize_covers(products,public,args.previous.parent if args.previous else None)
     data={'version':2,'updated_at':now,'products':products,'sources':snapshot['sources']}
     (public/'catalog.json').write_text(catalog.safe_json(data))
     for name in ('index.html','gallery.js','gallery.css','refresh.html','layout-check.html'): shutil.copyfile(ROOT/name,public/name)
